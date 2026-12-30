@@ -1,0 +1,6 @@
+Package {
+    name: "ini"
+    version: "0.1.0"
+    entry: "ini.main"
+    ffi: Ffi {}
+}

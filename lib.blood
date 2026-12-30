@@ -1,0 +1,266 @@
+namespace ini
+
+// ini: INI configuration parser/serializer for Blood 0.0.28.
+// Pure parse/serialize; duplicate keys: last value wins, first position kept.
+
+pub struct Entry {
+    section: str,
+    key: str,
+    value: str,
+}
+
+pub struct Ini {
+    entries: Vec<Entry>,
+}
+
+pub fn Ini.len(d: Ini) -> u64 { d.entries.len() }
+
+fn bytes_to_str(bs: [u8]) -> str {
+    let r = try std.text.from_utf8_slice(bs)
+    r.ok() ?? ""
+}
+
+// Value for section+key (section "" is the global section).
+pub fn Ini.get(d: Ini, section: str, key: str) -> Option<str> {
+    for e in d.entries {
+        if e.section == section && e.key == key { return .Some(e.value.clone()) }
+    }
+    .None
+}
+
+// Dotted access: get_path("server.host"); a bare "host" means global.
+pub fn Ini.get_path(d: Ini, path: str) -> Option<str> {
+    let bs: [u8] = path
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == 46u8 {
+            return d.get(bytes_to_str(bs[0..i]), bytes_to_str(bs[i + 1u64..bs.len()]))
+        }
+        i += 1u64
+    }
+    d.get("", path)
+}
+
+pub fn Ini.has(d: Ini, section: str, key: str) -> bool { d.get(section, key).is_some() }
+
+pub fn Ini.get_or(d: Ini, section: str, key: str, fallback: str) -> str {
+    d.get(section, key) ?? fallback.clone()
+}
+
+// Section names in first-appearance order ("" first if globals exist).
+pub fn Ini.sections(d: Ini) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in d.entries {
+        let seen = false
+        for s in out { if s == e.section { seen = true } }
+        if !seen { out.push(e.section.clone()) }
+    }
+    out
+}
+
+pub fn Ini.keys(d: Ini, section: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in d.entries {
+        if e.section == section { out.push(e.key.clone()) }
+    }
+    out
+}
+
+pub fn Ini.set(mut d: Ini, section: str, key: str, value: str) {
+    for e in mut d.entries {
+        if e.section == section && e.key == key {
+            e.value = value.clone()
+            return
+        }
+    }
+    d.entries.push(Entry { section: section.clone(), key: key.clone(), value: value.clone() })
+}
+
+fn unquote(v: str) -> str {
+    let bs: [u8] = v
+    if bs.len() >= 2u64 && (bs[0] == 34u8 || bs[0] == 39u8) && bs[bs.len() - 1u64] == bs[0] {
+        let inner = bytes_to_str(bs[1..bs.len() - 1u64])
+        if bs[0] == 39u8 { return inner }
+        let ib: [u8] = inner
+        let buf = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < ib.len() {
+            if ib[i] == 92u8 && i + 1u64 < ib.len() {
+                let e = ib[i + 1u64]
+                if e == 110u8 { buf.push_byte(10u8); i += 2u64 }
+                else if e == 116u8 { buf.push_byte(9u8); i += 2u64 }
+                else if e == 114u8 { buf.push_byte(13u8); i += 2u64 }
+                else if e == 92u8 { buf.push_byte(92u8); i += 2u64 }
+                else if e == 34u8 { buf.push_byte(34u8); i += 2u64 }
+                else { buf.push_byte(ib[i]); i += 1u64 }
+            } else {
+                buf.push_byte(ib[i])
+                i += 1u64
+            }
+        }
+        return bytes_to_str(buf.view_of())
+    }
+    v.clone()
+}
+
+fn strip_inline_comment(v: str) -> str {
+    let bs: [u8] = v
+    let i: u64 = 1u64
+    while i < bs.len() {
+        if (bs[i] == 59u8 || bs[i] == 35u8) && (bs[i - 1u64] == 32u8 || bs[i - 1u64] == 9u8) {
+            return bytes_to_str(bs[0..i]).trim().clone()
+        }
+        i += 1u64
+    }
+    v.clone()
+}
+
+// Parse INI text: [section] headers, key=value (also key:value and bare
+// key), ; and # full-line comments, inline comments after whitespace in
+// unquoted values, single-quoted (literal) and double-quoted (escapes
+// \n \t \r \\ \") values, CRLF and a UTF-8 BOM. Malformed lines are
+// skipped; there is no interpolation and no multiline values.
+pub fn parse(text: str) -> Ini {
+    let doc = Ini { entries: [] }
+    let body = text.clone()
+    let bs: [u8] = body
+    if bs.len() >= 3u64 && bs[0] == 239u8 && bs[1] == 187u8 && bs[2] == 191u8 {
+        body = bytes_to_str(bs[3..bs.len()])
+    }
+    let section = ""
+    for raw in body.lines() {
+        let line = raw.trim().clone()
+        if line == "" { continue }
+        let lb: [u8] = line
+        if lb[0] == 59u8 || lb[0] == 35u8 { continue }
+        if lb[0] == 91u8 && line.ends_with("]") {
+            section = bytes_to_str(lb[1..lb.len() - 1u64]).trim().clone()
+            continue
+        }
+        let sep: i64 = -1i64
+        let i: u64 = 0u64
+        while i < lb.len() {
+            if lb[i] == 61u8 || lb[i] == 58u8 { sep = i.to_i64(); break }
+            i += 1u64
+        }
+        if sep < 0i64 {
+            doc.set(section, line, "")
+        } else {
+            let at = sep.to_u64()
+            let key = bytes_to_str(lb[0..at]).trim().clone()
+            if key == "" { continue }
+            let raw_value = bytes_to_str(lb[at + 1u64..lb.len()]).trim().clone()
+            let vb: [u8] = raw_value
+            let value = if vb.len() > 0u64 && (vb[0] == 34u8 || vb[0] == 39u8) {
+                unquote(raw_value)
+            } else {
+                strip_inline_comment(raw_value)
+            }
+            doc.set(section, key, value)
+        }
+    }
+    doc
+}
+
+fn needs_quote(v: str) -> bool {
+    if v == "" { return false }
+    let bs: [u8] = v
+    if bs[0] == 32u8 || bs[bs.len() - 1u64] == 32u8 { return true }
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 59u8 || b == 35u8 || b == 10u8 || b == 34u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn render_value(v: str) -> str {
+    if !needs_quote(v) { return v.clone() }
+    let out = "\""
+    let bs: [u8] = v
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 34u8 { out.push("\\\"") }
+        else if b == 92u8 { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 9u8 { out.push("\\t") }
+        else if b == 13u8 { out.push("\\r") }
+        else { out.push(bytes_to_str(bs[i..i + 1u64])) }
+        i += 1u64
+    }
+    out.push("\"")
+    out
+}
+
+// Serialize back to INI text. parse(doc.to_string()) preserves every
+// section/key/value (comments and original quoting are not kept).
+pub fn Ini.to_string(d: Ini) -> str {
+    let out = ""
+    let first = true
+    for section in d.sections() {
+        if !first { out.push("\n") }
+        first = false
+        if section != "" { out.push("[${section}]\n") }
+        for e in d.entries {
+            if e.section == section {
+                out.push("${e.key}=${render_value(e.value)}\n")
+            }
+        }
+    }
+    out
+}
+
+test "sections and dotted access" {
+    let doc = parse("title=Demo\n[server]\nhost=localhost\nport=8080\n[db]\nhost=db.local\n")
+    assert doc.get("", "title") == .Some("Demo")
+    assert doc.get("server", "port") == .Some("8080")
+    assert doc.get_path("server.host") == .Some("localhost")
+    assert doc.get_path("title") == .Some("Demo")
+    assert doc.get_path("server.missing").is_none()
+    assert doc.get_or("x", "y", "fallback") == "fallback"
+    let secs = doc.sections()
+    assert secs.len() == 3u64 && secs[1] == "server"
+    assert doc.keys("server").len() == 2u64
+}
+
+test "comments quotes and separators" {
+    let doc = parse("; comment\n# also\na=1 ; inline\nb=two # inline\nc=x;y\nd=\"quoted ; kept\"\ne='literal \\n'\nf: colon\ng\n")
+    assert doc.get_path("a") == .Some("1")
+    assert doc.get_path("b") == .Some("two")
+    assert doc.get_path("c") == .Some("x;y")
+    assert doc.get_path("d") == .Some("quoted ; kept")
+    assert doc.get_path("e") == .Some("literal \\n")
+    assert doc.get_path("f") == .Some("colon")
+    assert doc.get_path("g") == .Some("")
+}
+
+test "duplicate keys last wins" {
+    let doc = parse("[s]\nk=1\nk=2\n[s]\nk=3\nother=x\n")
+    assert doc.get("s", "k") == .Some("3")
+    assert doc.len() == 2u64
+    doc.set("s", "k", "4")
+    assert doc.get("s", "k") == .Some("4")
+    doc.set("new", "k", "v")
+    assert doc.get("new", "k") == .Some("v")
+}
+
+test "serialize roundtrip" {
+    let src = "title=My App\nnote=\"has ; semicolon\"\nempty=\n[server]\nhost=localhost\npath=C:\\\\tmp\n"
+    let doc = parse(src)
+    let again = parse(doc.to_string())
+    assert again.len() == doc.len()
+    for e in doc.entries {
+        assert again.get(e.section, e.key) == .Some(e.value.clone())
+    }
+    assert doc.to_string().contains("[server]")
+}
+
+test "escapes crlf and junk lines" {
+    let doc = parse("a=\"line1\\nline2\"\r\n=orphan\r\n[unclosed\r\nb=2\r\n")
+    assert doc.get_path("a") == .Some("line1\nline2")
+    assert doc.get_path("b") == .Some("2")
+    assert parse("").len() == 0u64
+    assert parse("; only a comment\n").to_string() == ""
+}
